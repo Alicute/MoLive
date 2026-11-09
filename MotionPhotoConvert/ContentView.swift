@@ -16,8 +16,6 @@ struct ContentView: View {
     @State private var showingFileImporter = false
     @State private var showingAlert = false
     @State private var alertMessage = ""
-    @State private var showingShareSheet = false
-    @State private var convertedFileURL: URL?
     
     var body: some View {
         NavigationView {
@@ -72,15 +70,10 @@ struct ContentView: View {
             } message: {
                 Text(alertMessage)
             }
-            .sheet(isPresented: $showingShareSheet) {
-                if let url = convertedFileURL {
-                    ShareSheet(activityItems: [url])
-                }
-            }
             .photosPicker(
                 isPresented: $showingPhotoPicker,
                 selection: $conversionState.selectedItems,
-                maxSelectionCount: 10,
+                maxSelectionCount: nil,
                 matching: conversionState.convertMode == .motionJPEGToLive ? .images : .livePhotos
             )
             .fileImporter(
@@ -146,14 +139,18 @@ struct ContentView: View {
             do {
                 if let data = try await item.loadTransferable(type: Data.self),
                    let image = UIImage(data: data) {
-                    conversionState.selectedPhotos.append(image)
+                    // 只保留缩略图做预览，避免选中大量照片时全尺寸图占满内存
+                    let thumbnail = (try? await image.byPreparingThumbnail(ofSize: CGSize(width: 300, height: 300))) ?? image
+                    conversionState.selectedPhotos.append(thumbnail)
                     
-                    // 创建临时文件
-                    let tempURL = FileManager.default.temporaryDirectory
-                        .appendingPathComponent(UUID().uuidString)
-                        .appendingPathExtension("jpg")
-                    try data.write(to: tempURL)
-                    conversionState.selectedURLs.append(tempURL)
+                    // 只有 Motion→Live 方向需要落地文件，另一个方向批量选择时不写盘
+                    if conversionState.convertMode == .motionJPEGToLive {
+                        let tempURL = FileManager.default.temporaryDirectory
+                            .appendingPathComponent(UUID().uuidString)
+                            .appendingPathExtension("jpg")
+                        try data.write(to: tempURL)
+                        conversionState.selectedURLs.append(tempURL)
+                    }
                     
                     // 更新进度
                     conversionState.conversionProgress = Double(index + 1) / Double(conversionState.selectedItems.count)
@@ -173,40 +170,88 @@ struct ContentView: View {
         conversionState.isConverting = true
         conversionState.conversionProgress = 0
         
-        do {
-            switch conversionState.convertMode {
-            case .motionJPEGToLive:
+        switch conversionState.convertMode {
+        case .motionJPEGToLive:
+            do {
                 if let url = conversionState.selectedURLs.first {
                     try await MotionJPEGToLiveConverter.shared.convert(from: url)
                     showingAlert = true
                     alertMessage = "转换成功！Live Photo 已保存到相册。"
                 }
-            case .liveToMotionJPEG:
-                if let item = conversionState.selectedItems.first {
-                    let processedURL = try await LiveToMotionJPEGConverter.shared.convert(from: item)
-                    convertedFileURL = processedURL
-                    showingShareSheet = true
-                }
+            } catch let error as NSError {
+                showingAlert = true
+                alertMessage = photoLibraryErrorMessage(for: error)
             }
-        } catch let error as NSError {
-            showingAlert = true
+            conversionState.conversionProgress = 1.0
             
-            if error.domain == "PHPhotosErrorDomain" {
-                switch error.code {
-                case -1:
-                    alertMessage = "保存失败。请尝试以下步骤：\n1. 删除应用重新安装\n2. 在设置中关闭相册权限再重新打开\n3. 重启设备后重试"
-                case 3300:
-                    alertMessage = "无法保存到相册，请检查存储空间是否充足"
-                default:
-                    alertMessage = "保存到相册失败：\(error.localizedDescription)"
+        case .liveToMotionJPEG:
+            let items = conversionState.selectedItems
+            var savedCount = 0
+            var failures: [String] = []
+            
+            for (index, item) in items.enumerated() {
+                do {
+                    let tempURL = try await LiveToMotionJPEGConverter.shared.convert(from: item)
+                    defer { try? FileManager.default.removeItem(at: tempURL.deletingLastPathComponent()) }
+                    try saveToDocuments(tempURL, baseName: originalBaseName(for: item))
+                    savedCount += 1
+                } catch {
+                    failures.append(error.localizedDescription)
                 }
+                conversionState.conversionProgress = Double(index + 1) / Double(max(items.count, 1))
+            }
+            
+            showingAlert = true
+            if failures.isEmpty {
+                alertMessage = "已转换 \(savedCount) 张，保存在「文件 → 我的 iPhone → \(outputFolderName)」。"
             } else {
-                alertMessage = "转换失败：\(error.localizedDescription)"
+                alertMessage = "成功 \(savedCount) 张，失败 \(failures.count) 张。\n\(failures[0])"
             }
         }
         
         conversionState.isConverting = false
-        conversionState.conversionProgress = 1.0
+    }
+    
+    private var outputFolderName: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? "MoLive"
+    }
+    
+    // 优先沿用原图文件名（IMG_1234.HEIC -> IMG_1234.jpg），便于和相册对照
+    private func originalBaseName(for item: PhotosPickerItem) -> String {
+        if let identifier = item.itemIdentifier,
+           let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject,
+           let resource = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .photo }) {
+            return (resource.originalFilename as NSString).deletingPathExtension
+        }
+        return "MVIMG_\(UUID().uuidString.prefix(8))"
+    }
+    
+    private func saveToDocuments(_ source: URL, baseName: String) throws {
+        let fileManager = FileManager.default
+        let directory = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        
+        var destination = directory.appendingPathComponent(baseName).appendingPathExtension("jpg")
+        var suffix = 1
+        while fileManager.fileExists(atPath: destination.path) {
+            destination = directory.appendingPathComponent("\(baseName)-\(suffix)").appendingPathExtension("jpg")
+            suffix += 1
+        }
+        try fileManager.moveItem(at: source, to: destination)
+    }
+    
+    private func photoLibraryErrorMessage(for error: NSError) -> String {
+        guard error.domain == "PHPhotosErrorDomain" else {
+            return "转换失败：\(error.localizedDescription)"
+        }
+        switch error.code {
+        case -1:
+            return "保存失败。请尝试以下步骤：\n1. 删除应用重新安装\n2. 在设置中关闭相册权限再重新打开\n3. 重启设备后重试"
+        case 3300:
+            return "无法保存到相册，请检查存储空间是否充足"
+        default:
+            return "保存到相册失败：\(error.localizedDescription)"
+        }
     }
 }
 

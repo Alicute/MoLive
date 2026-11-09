@@ -91,13 +91,8 @@ extension Converter {
             let photoData = try Data(contentsOf: photoWithMetadata)
             print("添加元数据后的照片大小: \(photoData.count) 字节")
             
-            // 合并数据
+            // 合并数据（保留 JPEG 的 EOI，视频紧跟在 EOI 之后）
             var finalData = try Data(contentsOf: photoWithMetadata)
-            
-            // 确保JPEG文件结构完整
-            if finalData.count >= 2 && finalData[finalData.count - 2] == 0xFF && finalData[finalData.count - 1] == 0xD9 {
-                finalData.removeLast(2)
-            }
             
             // 附加视频数据并写入最终文件
             finalData.append(videoData)
@@ -324,8 +319,8 @@ extension Converter {
             throw ConversionError.conversionFailed
         }
 
-        // 读取生成的图像数据
-        var finalData = try Data(contentsOf: outputURL)
+        // 读取生成的图像数据，先剥掉原图自带的 XMP，避免出现两段 XMP
+        var finalData = stripXmpSegments(from: try Data(contentsOf: outputURL))
         
         // 在 JPEG 头部之后插入 EXIF 和 XMP 段
         if finalData.count >= 2 {
@@ -344,5 +339,64 @@ extension Converter {
         }
 
         return outputURL
+    }
+    
+    // 移除 JPEG 里已有的 APP1 XMP 段（原图可能自带 Apple XMP），其余段原样保留
+    private func stripXmpSegments(from input: Data) -> Data {
+        let xmpIdentifier = Array("http://ns.adobe.com/xap/1.0/\0".utf8)
+        guard input.count > 4, input[0] == 0xFF, input[1] == 0xD8 else { return input }
+        
+        var output = Data()
+        output.reserveCapacity(input.count)
+        output.append(contentsOf: [0xFF, 0xD8])
+        var index = 2
+        
+        while index + 1 < input.count {
+            guard input[index] == 0xFF else {
+                output.append(input[index])
+                index += 1
+                continue
+            }
+            
+            let marker = input[index + 1]
+            
+            // 扫描数据及之后的内容整体保留
+            if marker == 0xDA || marker == 0xD9 {
+                output.append(input[index...])
+                return output
+            }
+            
+            // 无长度字段的独立标记
+            if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+                output.append(contentsOf: [0xFF, marker])
+                index += 2
+                continue
+            }
+            
+            guard index + 3 < input.count else {
+                output.append(input[index...])
+                return output
+            }
+            let length = Int(input[index + 2]) << 8 | Int(input[index + 3])
+            let end = index + 2 + length
+            guard length >= 2, end <= input.count else {
+                output.append(input[index...])
+                return output
+            }
+            
+            let identifierEnd = index + 4 + xmpIdentifier.count
+            let isXmp = marker == 0xE1
+                && identifierEnd <= end
+                && input[(index + 4)..<identifierEnd].elementsEqual(xmpIdentifier)
+            if !isXmp {
+                output.append(input[index..<end])
+            }
+            index = end
+        }
+        
+        if index < input.count {
+            output.append(input[index...])
+        }
+        return output
     }
 } 
