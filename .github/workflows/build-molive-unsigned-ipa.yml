@@ -90,7 +90,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ipa-${{ github.run_number }}
-          name: MoLive unsigned IPA #${{ github.run_number }}
+          name: "MoLive unsigned IPA #${{ github.run_number }}"
           files: ${{ runner.temp }}/ipa/MoLive-unsigned.ipa
           body: |
             未签名 IPA，GitHub Actions 构建，commit `${{ github.sha }}`。

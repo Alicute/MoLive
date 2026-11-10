@@ -116,7 +116,7 @@ struct ContentView: View {
             guard let data = try? Data(contentsOf: url),
                   let image = UIImage(data: data) else { continue }
             
-            let thumbnail = (try? await image.byPreparingThumbnail(ofSize: CGSize(width: 300, height: 300))) ?? image
+            let thumbnail = (await image.byPreparingThumbnail(ofSize: CGSize(width: 300, height: 300))) ?? image
             conversionState.selectedPhotos.append(thumbnail)
             
             guard conversionState.convertMode == .motionJPEGToLive else { continue }
@@ -153,7 +153,7 @@ struct ContentView: View {
                 if let data = try await item.loadTransferable(type: Data.self),
                    let image = UIImage(data: data) {
                     // 只保留缩略图做预览，避免选中大量照片时全尺寸图占满内存
-                    let thumbnail = (try? await image.byPreparingThumbnail(ofSize: CGSize(width: 300, height: 300))) ?? image
+                    let thumbnail = (await image.byPreparingThumbnail(ofSize: CGSize(width: 300, height: 300))) ?? image
                     conversionState.selectedPhotos.append(thumbnail)
                     
                     // 只有 Motion→Live 方向需要落地文件，另一个方向批量选择时不写盘
