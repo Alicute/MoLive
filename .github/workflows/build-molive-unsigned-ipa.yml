@@ -1,0 +1,98 @@
+name: build-molive-unsigned-ipa
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "MotionPhotoConvert/**"
+      - "MotionPhotoConvert.xcodeproj/**"
+      - ".github/workflows/build-molive-unsigned-ipa.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-molive-unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # 工程 objectVersion=77 + 部署目标 iOS 18.0，需要 Xcode 16+；macos-15 默认满足
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      APP_NAME: MotionPhotoConvert
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 打印工具链
+        run: |
+          xcodebuild -version
+          sw_vers -productVersion
+
+      - name: 构建未签名 .app
+        run: |
+          set -o pipefail
+          # 用 SYMROOT 固定产物路径，避免 -derivedDataPath 与 -target 在部分 Xcode 版本上冲突
+          xcodebuild \
+            -project MotionPhotoConvert.xcodeproj \
+            -target MotionPhotoConvert \
+            -configuration Release \
+            -sdk iphoneos \
+            SYMROOT="$RUNNER_TEMP/build" \
+            OBJROOT="$RUNNER_TEMP/obj" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_ENTITLEMENTS="" \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            ONLY_ACTIVE_ARCH=NO \
+            ARCHS=arm64 \
+            build | tee "$RUNNER_TEMP/xcodebuild.log"
+
+      - name: 打包成 Payload/*.ipa
+        run: |
+          set -euo pipefail
+
+          APP_DIR="$RUNNER_TEMP/build/Release-iphoneos/$APP_NAME.app"
+          if [ ! -d "$APP_DIR" ]; then
+            echo "预期路径不存在，回退搜索..."
+            APP_DIR=$(find "$RUNNER_TEMP/build" -maxdepth 2 -name "$APP_NAME.app" -type d | head -n 1)
+          fi
+          test -n "$APP_DIR" && test -d "$APP_DIR"
+          echo "APP_DIR=$APP_DIR"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_DIR/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$APP_DIR/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP_DIR/Info.plist" || true
+
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP_DIR" "$RUNNER_TEMP/ipa/Payload/"
+          # 未签名包必须没有这些，否则侧载工具会误判
+          rm -rf "$RUNNER_TEMP/ipa/Payload/$APP_NAME.app/_CodeSignature" \
+                 "$RUNNER_TEMP/ipa/Payload/$APP_NAME.app/embedded.mobileprovision"
+
+          cd "$RUNNER_TEMP/ipa"
+          zip -qry "MoLive-unsigned.ipa" Payload
+          ls -lh "MoLive-unsigned.ipa"
+          unzip -l "MoLive-unsigned.ipa" | head -n 15
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoLive-unsigned-ipa
+          path: ${{ runner.temp }}/ipa/MoLive-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 挂到 Release（免登录直链下载）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ipa-${{ github.run_number }}
+          name: MoLive unsigned IPA #${{ github.run_number }}
+          files: ${{ runner.temp }}/ipa/MoLive-unsigned.ipa
+          body: |
+            未签名 IPA，GitHub Actions 构建，commit `${{ github.sha }}`。
+            侧载：Sideloadly / AltStore，系统要求 iOS 18.0+。
+            GPL-3.0：二次分发需一并提供源码。
