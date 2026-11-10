@@ -52,7 +52,7 @@ extension Converter {
         }
     }
     
-    func saveLivePhotoToLibrary(photoURL: URL, videoURL: URL) async throws {
+    func saveLivePhotoToLibrary(photoURL: URL, videoURL: URL, albumTitle: String? = nil) async throws {
         guard await checkPhotoLibraryPermission() else {
             throw ConversionError.noPermission
         }
@@ -62,13 +62,9 @@ extension Converter {
         // 1. 生成 Live Photo 资源
         let resources = try await generateLivePhotoResources(from: photoURL, videoURL: videoURL)
         
-        // 2. 保存到相册
+        // 2. 保存到相册（可同时归入按时间命名的相簿）
         print("开始保存到相册...")
-        try await saveLivePhotoResources(resources)
-        
-        // 3. 清理临时文件
-        try? FileManager.default.removeItem(at: resources.pairedImage)
-        try? FileManager.default.removeItem(at: resources.pairedVideo)
+        try saveLivePhotoResources(resources, albumTitle: albumTitle)
         
         print("Live Photo保存成功")
     }
@@ -171,14 +167,50 @@ extension Converter {
         return (pairedImageURL, pairedVideoURL)
     }
     
-    private func saveLivePhotoResources(_ resources: LivePhotoResources) async throws {
+    private func saveLivePhotoResources(_ resources: LivePhotoResources, albumTitle: String?) throws {
+        var placeholder: PHObjectPlaceholder?
+        
         try PHPhotoLibrary.shared().performChangesAndWait {
             let request = PHAssetCreationRequest.forAsset()
             let options = PHAssetResourceCreationOptions()
             options.shouldMoveFile = true
             request.addResource(with: .photo, fileURL: resources.pairedImage, options: options)
             request.addResource(with: .pairedVideo, fileURL: resources.pairedVideo, options: options)
+            placeholder = request.placeholderForCreatedAsset
         }
+        
+        // 相册只是归类手段，失败不影响 Live Photo 本身已保存
+        guard let albumTitle,
+              let identifier = placeholder?.localIdentifier,
+              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else {
+            return
+        }
+        try? addAsset(asset, toAlbumNamed: albumTitle)
+    }
+    
+    private func addAsset(_ asset: PHAsset, toAlbumNamed title: String) throws {
+        guard let album = fetchAlbum(named: title) ?? createAlbum(named: title) else { return }
+        
+        try PHPhotoLibrary.shared().performChangesAndWait {
+            PHAssetCollectionChangeRequest(for: album)?.addAssets([asset] as NSArray)
+        }
+    }
+    
+    private func fetchAlbum(named title: String) -> PHAssetCollection? {
+        let options = PHFetchOptions()
+        options.predicate = NSPredicate(format: "title == %@", title)
+        return PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: options).firstObject
+    }
+    
+    private func createAlbum(named title: String) -> PHAssetCollection? {
+        var placeholder: PHObjectPlaceholder?
+        try? PHPhotoLibrary.shared().performChangesAndWait {
+            placeholder = PHAssetCollectionChangeRequest
+                .creationRequestForAssetCollection(withTitle: title)
+                .placeholderForCreatedAssetCollection
+        }
+        guard let identifier = placeholder?.localIdentifier else { return nil }
+        return PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [identifier], options: nil).firstObject
     }
     
     func getLivePhotoResources(from livePhoto: PHLivePhoto) async throws -> (photoURL: URL, videoURL: URL) {

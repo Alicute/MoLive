@@ -108,11 +108,24 @@ struct ContentView: View {
         conversionState.selectedURLs.removeAll()
         
         for url in urls {
+            // 文件 App 返回的是 security-scoped URL，读完立即释放；同时复制到临时目录，
+            // 转换阶段就不依赖授权是否还生效
+            let didAccess = url.startAccessingSecurityScopedResource()
+            defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+            
             guard let data = try? Data(contentsOf: url),
                   let image = UIImage(data: data) else { continue }
             
-            conversionState.selectedPhotos.append(image)
-            conversionState.selectedURLs.append(url)
+            let thumbnail = (try? await image.byPreparingThumbnail(ofSize: CGSize(width: 300, height: 300))) ?? image
+            conversionState.selectedPhotos.append(thumbnail)
+            
+            guard conversionState.convertMode == .motionJPEGToLive else { continue }
+            
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension("jpg")
+            guard (try? data.write(to: tempURL)) != nil else { continue }
+            conversionState.selectedURLs.append(tempURL)
         }
     }
     
@@ -170,19 +183,32 @@ struct ContentView: View {
         conversionState.isConverting = true
         conversionState.conversionProgress = 0
         
+        // 一次转换里的所有产物都归入同一个时间目录，方便按批次查找
+        let folderName = hourStamp()
+        
         switch conversionState.convertMode {
         case .motionJPEGToLive:
-            do {
-                if let url = conversionState.selectedURLs.first {
-                    try await MotionJPEGToLiveConverter.shared.convert(from: url)
-                    showingAlert = true
-                    alertMessage = "转换成功！Live Photo 已保存到相册。"
+            let urls = conversionState.selectedURLs
+            var savedCount = 0
+            var failures: [String] = []
+            
+            for (index, url) in urls.enumerated() {
+                do {
+                    try await MotionJPEGToLiveConverter.shared.convert(from: url, albumTitle: folderName)
+                    savedCount += 1
+                } catch {
+                    failures.append(error.localizedDescription)
                 }
-            } catch let error as NSError {
-                showingAlert = true
-                alertMessage = photoLibraryErrorMessage(for: error)
+                try? FileManager.default.removeItem(at: url)
+                conversionState.conversionProgress = Double(index + 1) / Double(max(urls.count, 1))
             }
-            conversionState.conversionProgress = 1.0
+            
+            showingAlert = true
+            if failures.isEmpty {
+                alertMessage = "已转换 \(savedCount) 张，Live Photo 已存入相册相簿「\(folderName)」。"
+            } else {
+                alertMessage = "成功 \(savedCount) 张，失败 \(failures.count) 张。\n\(failures[0])"
+            }
             
         case .liveToMotionJPEG:
             let items = conversionState.selectedItems
@@ -193,7 +219,7 @@ struct ContentView: View {
                 do {
                     let tempURL = try await LiveToMotionJPEGConverter.shared.convert(from: item)
                     defer { try? FileManager.default.removeItem(at: tempURL.deletingLastPathComponent()) }
-                    try saveToDocuments(tempURL, baseName: originalBaseName(for: item))
+                    try saveToDocuments(tempURL, baseName: originalBaseName(for: item), folder: folderName)
                     savedCount += 1
                 } catch {
                     failures.append(error.localizedDescription)
@@ -203,7 +229,7 @@ struct ContentView: View {
             
             showingAlert = true
             if failures.isEmpty {
-                alertMessage = "已转换 \(savedCount) 张，保存在「文件 → 我的 iPhone → \(outputFolderName)」。"
+                alertMessage = "已转换 \(savedCount) 张，保存在「文件 → 我的 iPhone → \(outputFolderName)/\(folderName)」。"
             } else {
                 alertMessage = "成功 \(savedCount) 张，失败 \(failures.count) 张。\n\(failures[0])"
             }
@@ -216,6 +242,14 @@ struct ContentView: View {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? "MoLive"
     }
     
+    // 2026111009 形式的当前时间戳，用作一次转换的输出目录名
+    private func hourStamp() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMddHH"
+        return formatter.string(from: Date())
+    }
+    
     // 优先沿用原图文件名（IMG_1234.HEIC -> IMG_1234.jpg），便于和相册对照
     private func originalBaseName(for item: PhotosPickerItem) -> String {
         if let identifier = item.itemIdentifier,
@@ -226,9 +260,10 @@ struct ContentView: View {
         return "MVIMG_\(UUID().uuidString.prefix(8))"
     }
     
-    private func saveToDocuments(_ source: URL, baseName: String) throws {
+    private func saveToDocuments(_ source: URL, baseName: String, folder: String) throws {
         let fileManager = FileManager.default
-        let directory = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let documents = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let directory = documents.appendingPathComponent(folder, isDirectory: true)
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         
         var destination = directory.appendingPathComponent(baseName).appendingPathExtension("jpg")

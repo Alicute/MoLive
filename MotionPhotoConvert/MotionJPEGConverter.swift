@@ -5,7 +5,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 extension Converter {
-    func convertMotionJPEGToLivePhoto(from url: URL) async throws -> PHLivePhoto {
+    func convertMotionJPEGToLivePhoto(from url: URL, albumTitle: String? = nil) async throws -> PHLivePhoto {
         print("开始转换动态照片...")
         
         // 读取文件数据
@@ -34,7 +34,7 @@ extension Converter {
         let livePhoto = try await createLivePhoto(photoURL: tempPhotoURL, videoURL: processedVideoURL)
         
         // 保存到相册
-        try await saveLivePhotoToLibrary(photoURL: tempPhotoURL, videoURL: processedVideoURL)
+        try await saveLivePhotoToLibrary(photoURL: tempPhotoURL, videoURL: processedVideoURL, albumTitle: albumTitle)
         
         return livePhoto
     }
@@ -181,25 +181,67 @@ extension Converter {
         }
         
         // 查找视频数据的起始位置
-        var videoStartIndex = imageEndIndex
-        while videoStartIndex < data.count - 4 {
-            // 检查常见的视频文件头
-            if data[videoStartIndex..<min(videoStartIndex + 4, data.count)].elementsEqual([0x00, 0x00, 0x00, 0x18]) ||  // MOV
-               data[videoStartIndex..<min(videoStartIndex + 4, data.count)].elementsEqual([0x66, 0x74, 0x79, 0x70]) {   // MP4
-                break
-            }
-            videoStartIndex += 1
-        }
-        
-        guard videoStartIndex < data.count - 4 else {
-            throw ConversionError.invalidInput
-        }
-        
+        let videoStartIndex = try findVideoStart(in: data, after: imageEndIndex)
         let videoData = data.suffix(from: videoStartIndex)
         
         // 保存分离的数据
         try imageData.write(to: photoURL, options: [.atomic])
         try videoData.write(to: videoURL, options: [.atomic])
+    }
+    
+    // 定位追加在 JPEG 之后的视频起点：优先用 XMP 里的偏移量，失败再扫描 MP4/MOV 的 box 头
+    private func findVideoStart(in data: Data, after imageEndIndex: Int) throws -> Int {
+        if let offset = microVideoOffset(in: data) {
+            let candidate = data.count - offset
+            if candidate > imageEndIndex, isVideoBox(at: candidate, in: data) {
+                return candidate
+            }
+        }
+        
+        var index = imageEndIndex
+        while index + 8 <= data.count {
+            if isVideoBox(at: index, in: data) {
+                return index
+            }
+            index += 1
+        }
+        
+        throw ConversionError.invalidInput
+    }
+    
+    // ISO BMFF 的 box 头：4 字节长度 + 4 字节类型
+    private func isVideoBox(at index: Int, in data: Data) -> Bool {
+        guard index + 8 <= data.count else { return false }
+        let boxTypes = ["ftyp", "moov", "mdat", "wide", "free", "skip", "styp", "uuid"]
+        let fourCC = String(decoding: data[(index + 4)..<(index + 8)], as: UTF8.self)
+        guard boxTypes.contains(fourCC) else { return false }
+        
+        let size = Int(data[index]) << 24 | Int(data[index + 1]) << 16
+            | Int(data[index + 2]) << 8 | Int(data[index + 3])
+        return size == 0 || size == 1 || size >= 8
+    }
+    
+    // 解析 GCamera/Camera 命名空间下的 MicroVideoOffset（视频起点距文件末尾的字节数）
+    private func microVideoOffset(in data: Data) -> Int? {
+        // XMP 在文件前部，只扫前 1 MB，避免把视频数据当文本解析
+        let head = data.prefix(min(data.count, 1 << 20))
+        guard let text = String(data: head, encoding: .isoLatin1) else { return nil }
+        
+        for key in ["GCamera:MicroVideoOffset", "Camera:MicroVideoOffset"] {
+            guard let range = text.range(of: key) else { continue }
+            let tail = text[range.upperBound...]
+            guard let start = tail.firstIndex(where: { $0.isASCII && $0.isNumber }) else { continue }
+            
+            var digits = ""
+            for character in tail[start...] {
+                guard character.isASCII, character.isNumber else { break }
+                digits.append(character)
+            }
+            if let value = Int(digits), value > 0 {
+                return value
+            }
+        }
+        return nil
     }
     
     private func addXiaomiMetadata(to url: URL, offset: Int) async throws -> URL {

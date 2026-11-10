@@ -6,7 +6,7 @@ class MotionJPEGToLiveConverter {
     static let shared = MotionJPEGToLiveConverter()
     private init() {}
     
-    func convert(from url: URL) async throws {
+    func convert(from url: URL, albumTitle: String? = nil) async throws {
         // 检查权限状态
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         
@@ -21,6 +21,6 @@ class MotionJPEGToLiveConverter {
         }
         
         // 转换并保存
-        _ = try await Converter.shared.convertMotionJPEGToLivePhoto(from: url)
+        _ = try await Converter.shared.convertMotionJPEGToLivePhoto(from: url, albumTitle: albumTitle)
     }
 } 
