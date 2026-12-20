@@ -213,6 +213,66 @@ extension Converter {
         return PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [identifier], options: nil).firstObject
     }
     
+    func getLivePhotoResources(fromAssetIdentifier assetIdentifier: String) async throws -> (photoURL: URL, videoURL: URL) {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetIdentifier], options: nil).firstObject else {
+            throw ConversionError.invalidInput
+        }
+
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let photoResource = resources.first(where: { $0.type == .fullSizePhoto })
+                ?? resources.first(where: { $0.type == .photo }),
+              let videoResource = resources.first(where: { $0.type == .fullSizePairedVideo })
+                ?? resources.first(where: { $0.type == .pairedVideo }) else {
+            throw ConversionError.invalidInput
+        }
+
+        let tempDirectory = try createTempDirectory(prefix: "LiveAssetTemp")
+        let photoExt = (photoResource.originalFilename as NSString).pathExtension
+        let photoURL = tempDirectory.appendingPathComponent("photo.\(photoExt.isEmpty ? "heic" : photoExt)")
+        let videoURL = tempDirectory.appendingPathComponent("video.mov")
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let resourceManager = PHAssetResourceManager.default()
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var firstError: Error?
+
+            let targets: [(PHAssetResource, URL)] = [
+                (photoResource, photoURL),
+                (videoResource, videoURL)
+            ]
+
+            for (resource, targetURL) in targets {
+                group.enter()
+                let options = PHAssetResourceRequestOptions()
+                options.isNetworkAccessAllowed = true
+                try? FileManager.default.removeItem(at: targetURL)
+
+                resourceManager.writeData(for: resource, toFile: targetURL, options: options) { writeError in
+                    defer { group.leave() }
+                    if let writeError = writeError {
+                        lock.lock()
+                        if firstError == nil { firstError = writeError }
+                        lock.unlock()
+                    }
+                }
+            }
+
+            group.notify(queue: .global(qos: .userInitiated)) {
+                if let error = firstError {
+                    try? FileManager.default.removeItem(at: tempDirectory)
+                    continuation.resume(throwing: error)
+                } else if FileManager.default.fileExists(atPath: photoURL.path),
+                          FileManager.default.fileExists(atPath: videoURL.path) {
+                    continuation.resume(returning: (photoURL, videoURL))
+                } else {
+                    try? FileManager.default.removeItem(at: tempDirectory)
+                    continuation.resume(throwing: ConversionError.conversionFailed)
+                }
+            }
+        }
+    }
+
     func getLivePhotoResources(from livePhoto: PHLivePhoto) async throws -> (photoURL: URL, videoURL: URL) {
         print("开始获取 Live Photo 资源...")
         
