@@ -109,9 +109,26 @@ struct LocalSendDeviceSheet: View {
                     }
 
                     if let manualError {
-                        Text(manualError)
-                            .font(.caption)
-                            .foregroundStyle(.red)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(manualError)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .textSelection(.enabled)
+                            HStack(spacing: 12) {
+                                Button("跳过探测直接按 HTTPS 添加") {
+                                    try? manager.forceAddDevice(address: manualIP, protocolName: "https")
+                                    manualIP = ""
+                                    self.manualError = nil
+                                }
+                                .font(.caption)
+                                Button("按 HTTP 添加") {
+                                    try? manager.forceAddDevice(address: manualIP, protocolName: "http")
+                                    manualIP = ""
+                                    self.manualError = nil
+                                }
+                                .font(.caption)
+                            }
+                        }
                     }
                 }
 

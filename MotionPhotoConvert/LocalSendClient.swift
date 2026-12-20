@@ -33,7 +33,7 @@ struct LocalSendDevice: Identifiable, Codable, Hashable {
 
 enum LocalSendError: LocalizedError {
     case invalidAddress
-    case unreachable(String)
+    case unreachable(String, String)
     case pinRequired(String)
     case rejected(String)
     case busy(String)
@@ -42,9 +42,9 @@ enum LocalSendError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidAddress:
-            return "无效的设备 IP 或端口"
-        case .unreachable(let host):
-            return "无法连接到 \(host)（请确认对方已打开 LocalSend 且在同一 Wi-Fi）"
+            return "无效的设备 IP 或端口（示例：192.168.1.100）"
+        case .unreachable(let host, let detail):
+            return "无法连接 \(host)\n诊断：\(detail)"
         case .pinRequired(let name):
             return "\(name) 需要 PIN 码，请在设备面板中填写正确 PIN"
         case .rejected(let name):
@@ -57,10 +57,27 @@ enum LocalSendError: LocalizedError {
     }
 }
 
-private final class LocalSendTrustDelegate: NSObject, URLSessionDelegate {
+/// 同时实现 Session 级与 Task 级证书代理，确保 async/await 下 100% 放行局域网 LocalSend 自签名证书
+private final class LocalSendTrustDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
     func urlSession(
         _ session: URLSession,
         didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    private func handleChallenge(
+        _ challenge: URLAuthenticationChallenge,
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
         if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
@@ -110,6 +127,11 @@ private struct LocalSendPrepareResponse: Codable {
     let files: [String: String]
 }
 
+private struct ProbeOutcome {
+    let device: LocalSendDevice?
+    let detail: String
+}
+
 @MainActor
 final class LocalSendManager: ObservableObject {
     static let shared = LocalSendManager()
@@ -119,6 +141,7 @@ final class LocalSendManager: ObservableObject {
     @Published var isScanning: Bool = false
     @Published var scanProgress: Double = 0
     @Published var lastScanHint: String = ""
+    @Published var localIPv4: String = ""
     @Published var pinCode: String = "" {
         didSet {
             UserDefaults.standard.set(pinCode, forKey: Keys.pinCode)
@@ -133,7 +156,8 @@ final class LocalSendManager: ObservableObject {
     }
 
     private let trustDelegate: LocalSendTrustDelegate
-    nonisolated private let probeSession: URLSession
+    nonisolated private let scanSession: URLSession
+    nonisolated private let manualSession: URLSession
     nonisolated private let uploadSession: URLSession
     private let clientFingerprint: String
 
@@ -141,17 +165,27 @@ final class LocalSendManager: ObservableObject {
         let delegate = LocalSendTrustDelegate()
         self.trustDelegate = delegate
 
-        let probeConfig = URLSessionConfiguration.ephemeral
-        probeConfig.timeoutIntervalForRequest = 1.2
-        probeConfig.timeoutIntervalForResource = 1.8
-        probeConfig.waitsForConnectivity = false
-        probeConfig.httpMaximumConnectionsPerHost = 2
-        self.probeSession = URLSession(configuration: probeConfig, delegate: delegate, delegateQueue: nil)
+        // 显式清空 connectionProxyDictionary，避免 iPhone 系统代理/VPN 劫持局域网 192.168.x.x 请求
+        let scanConfig = URLSessionConfiguration.ephemeral
+        scanConfig.timeoutIntervalForRequest = 2.0
+        scanConfig.timeoutIntervalForResource = 2.5
+        scanConfig.waitsForConnectivity = false
+        scanConfig.connectionProxyDictionary = [:]
+        scanConfig.httpMaximumConnectionsPerHost = 2
+        self.scanSession = URLSession(configuration: scanConfig, delegate: delegate, delegateQueue: nil)
+
+        let manualConfig = URLSessionConfiguration.ephemeral
+        manualConfig.timeoutIntervalForRequest = 5.0
+        manualConfig.timeoutIntervalForResource = 7.0
+        manualConfig.waitsForConnectivity = false
+        manualConfig.connectionProxyDictionary = [:]
+        self.manualSession = URLSession(configuration: manualConfig, delegate: delegate, delegateQueue: nil)
 
         let uploadConfig = URLSessionConfiguration.ephemeral
         uploadConfig.timeoutIntervalForRequest = 60
         uploadConfig.timeoutIntervalForResource = 180
         uploadConfig.waitsForConnectivity = false
+        uploadConfig.connectionProxyDictionary = [:]
         self.uploadSession = URLSession(configuration: uploadConfig, delegate: delegate, delegateQueue: nil)
 
         if let existing = UserDefaults.standard.string(forKey: Keys.fingerprint) {
@@ -162,6 +196,7 @@ final class LocalSendManager: ObservableObject {
             clientFingerprint = generated
         }
         pinCode = UserDefaults.standard.string(forKey: Keys.pinCode) ?? ""
+        localIPv4 = Self.currentWiFiIPv4() ?? ""
         loadPersistedState()
     }
 
@@ -189,8 +224,9 @@ final class LocalSendManager: ObservableObject {
         persistState()
     }
 
-    /// 优先快速探活已保存的常用设备（如你的小米手机、Windows 电脑）
+    /// 优先快速探活已保存的常用设备
     func refreshSavedDevices() async {
+        localIPv4 = Self.currentWiFiIPv4() ?? ""
         let saved = devices.filter { $0.isSaved }
         guard !saved.isEmpty else { return }
 
@@ -198,8 +234,13 @@ final class LocalSendManager: ObservableObject {
             for dev in saved {
                 group.addTask { [weak self] in
                     guard let self else { return (dev.id, nil) }
-                    let probed = await self.probeHost(ip: dev.ip, port: dev.port, preferredProtocol: dev.protocolName)
-                    return (dev.id, probed)
+                    let outcome = await self.probeHost(
+                        ip: dev.ip,
+                        port: dev.port,
+                        preferredProtocol: dev.protocolName,
+                        useManualTimeout: true
+                    )
+                    return (dev.id, outcome.device)
                 }
             }
             for await (id, probed) in group {
@@ -213,34 +254,35 @@ final class LocalSendManager: ObservableObject {
         persistState()
     }
 
-    /// 无需 Apple Multicast 特殊权限：直接并发探测当前 Wi-Fi 子网的 53317 端口（约 2~3 秒完成）
+    /// 并发探测当前 Wi-Fi 子网的 53317 端口
     func scanLAN(port: Int = 53317) async {
         guard !isScanning else { return }
         isScanning = true
         scanProgress = 0
-        lastScanHint = "正在扫描局域网 LocalSend 设备..."
+        localIPv4 = Self.currentWiFiIPv4() ?? ""
+        lastScanHint = localIPv4.isEmpty
+            ? "正在扫描局域网..."
+            : "本机 Wi-Fi: \(localIPv4)，正在扫描局域网 LocalSend..."
 
         defer {
             isScanning = false
             scanProgress = 1
         }
 
-        // 先将旧在线状态置灰，等扫描结果刷新
         for idx in devices.indices {
             devices[idx].isOnline = false
         }
 
-        // 先探活已保存设备
         await refreshSavedDevices()
 
-        guard let localIP = Self.currentWiFiIPv4() else {
-            lastScanHint = "未检测到 Wi-Fi IP，请确认已连接局域网或手动添加 IP"
+        guard !localIPv4.isEmpty else {
+            lastScanHint = "未检测到 Wi-Fi IP，请确认已连 Wi-Fi 或手动添加 IP"
             return
         }
 
-        let parts = localIP.split(separator: ".")
+        let parts = localIPv4.split(separator: ".")
         guard parts.count == 4 else {
-            lastScanHint = "本机 IP 异常 (\(localIP))，请手动添加设备 IP"
+            lastScanHint = "本机 IP 异常 (\(localIPv4))，请手动添加设备 IP"
             return
         }
         let prefix = "\(parts[0]).\(parts[1]).\(parts[2])"
@@ -250,7 +292,7 @@ final class LocalSendManager: ObservableObject {
         let total = candidates.count
         var completed = 0
         var foundCount = devices.filter(\.isOnline).count
-        let maxConcurrency = 48
+        let maxConcurrency = 40
 
         await withTaskGroup(of: LocalSendDevice?.self) { group in
             var nextIndex = 0
@@ -258,7 +300,7 @@ final class LocalSendManager: ObservableObject {
                 let ip = candidates[nextIndex]
                 nextIndex += 1
                 group.addTask { [weak self] in
-                    await self?.probeHost(ip: ip, port: port, preferredProtocol: "https")
+                    await self?.probeHost(ip: ip, port: port, preferredProtocol: "https", useManualTimeout: false).device
                 }
             }
 
@@ -275,7 +317,7 @@ final class LocalSendManager: ObservableObject {
                     let ip = candidates[nextIndex]
                     nextIndex += 1
                     group.addTask { [weak self] in
-                        await self?.probeHost(ip: ip, port: port, preferredProtocol: "https")
+                        await self?.probeHost(ip: ip, port: port, preferredProtocol: "https", useManualTimeout: false).device
                     }
                 }
             }
@@ -283,15 +325,19 @@ final class LocalSendManager: ObservableObject {
 
         persistState()
         if foundCount > 0 {
-            lastScanHint = "发现 \(foundCount) 台在线设备（网段 \(prefix).x）"
+            lastScanHint = "本机 \(localIPv4) · 发现 \(foundCount) 台在线设备"
         } else {
-            lastScanHint = "未扫到在线设备（\(prefix).x），请确认对方已打开 LocalSend 或手动添加 IP"
+            lastScanHint = "本机 \(localIPv4) · 未扫到设备（请检查系统设置→MoLive→本地网络是否已开，或下方手动输入小米 IP 查看详细诊断）"
         }
     }
 
-    /// 手动输入 IP（如 192.168.1.100 或 192.168.1.100:53317）探测并收藏
+    /// 手动输入 IP（支持 192.168.1.100 或 192.168.1.100:53317）探测并收藏
     func addManualDevice(address: String, defaultPort: Int = 53317) async throws -> LocalSendDevice {
-        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        localIPv4 = Self.currentWiFiIPv4() ?? ""
+        let trimmed = address
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "：", with: ":")
+            .replacingOccurrences(of: "。", with: ".")
         guard !trimmed.isEmpty else { throw LocalSendError.invalidAddress }
 
         let ip: String
@@ -308,8 +354,10 @@ final class LocalSendManager: ObservableObject {
             throw LocalSendError.invalidAddress
         }
 
-        guard var probed = await probeHost(ip: ip, port: port, preferredProtocol: "https") else {
-            throw LocalSendError.unreachable("\(ip):\(port)")
+        let outcome = await probeHost(ip: ip, port: port, preferredProtocol: "https", useManualTimeout: true)
+        guard var probed = outcome.device else {
+            let ipInfo = localIPv4.isEmpty ? "无Wi-Fi IP" : "本机 \(localIPv4)"
+            throw LocalSendError.unreachable("\(ip):\(port)", "\(ipInfo) | \(outcome.detail)")
         }
 
         probed.isSaved = true
@@ -317,6 +365,44 @@ final class LocalSendManager: ObservableObject {
         selectedDeviceIDs.insert(probed.id)
         persistState()
         return probed
+    }
+
+    /// 直接跳过探测强制保存 IP（适合特殊环境下手动指定 HTTPS/HTTP 地址）
+    func forceAddDevice(address: String, protocolName: String = "https", defaultPort: Int = 53317) throws {
+        let trimmed = address
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "：", with: ":")
+            .replacingOccurrences(of: "。", with: ".")
+        guard !trimmed.isEmpty else { throw LocalSendError.invalidAddress }
+
+        let ip: String
+        let port: Int
+        if let colon = trimmed.lastIndex(of: ":") {
+            ip = String(trimmed[..<colon])
+            port = Int(trimmed[trimmed.index(after: colon)...]) ?? defaultPort
+        } else {
+            ip = trimmed
+            port = defaultPort
+        }
+
+        guard ip.split(separator: ".").count == 4 else {
+            throw LocalSendError.invalidAddress
+        }
+
+        let device = LocalSendDevice(
+            ip: ip,
+            port: port,
+            alias: ip,
+            deviceModel: "手动添加",
+            deviceType: "mobile",
+            protocolName: protocolName,
+            fingerprint: "\(ip):\(port)",
+            isOnline: false,
+            isSaved: true
+        )
+        upsertDevice(device, preserveSaved: true)
+        selectedDeviceIDs.insert(device.id)
+        persistState()
     }
 
     /// 将单张已转换好的小米实况 Data 直接推送给指定 LocalSend 设备（0 落盘）
@@ -348,13 +434,12 @@ final class LocalSendManager: ObservableObject {
         prepareReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
         prepareReq.httpBody = prepareBody
 
-        // 若对方刚好处于上一张收尾的 409 busy 状态，短暂退避重试最多 2 次
         var prepareResponseData: Data?
         var prepareHTTPStatus = 0
         for attempt in 0..<3 {
             let (respData, resp) = try await uploadSession.data(for: prepareReq)
             guard let http = resp as? HTTPURLResponse else {
-                throw LocalSendError.unreachable("\(device.ip):\(device.port)")
+                throw LocalSendError.unreachable("\(device.ip):\(device.port)", "无有效 HTTP 响应")
             }
             prepareHTTPStatus = http.statusCode
             prepareResponseData = respData
@@ -369,7 +454,6 @@ final class LocalSendManager: ObservableObject {
         case 200:
             break
         case 204:
-            // LocalSend v2 协议约定：204 表示对方无需传输（已跳过）
             return
         case 401:
             throw LocalSendError.pinRequired(device.alias)
@@ -409,7 +493,7 @@ final class LocalSendManager: ObservableObject {
 
         let (_, uploadResp) = try await uploadSession.upload(for: uploadReq, from: data)
         guard let http = uploadResp as? HTTPURLResponse else {
-            throw LocalSendError.unreachable("\(device.ip):\(device.port)")
+            throw LocalSendError.unreachable("\(device.ip):\(device.port)", "上传无有效响应")
         }
         guard (200...299).contains(http.statusCode) else {
             throw LocalSendError.badResponse(device.alias, http.statusCode)
@@ -421,7 +505,7 @@ final class LocalSendManager: ObservableObject {
     private func makeSenderInfo(protocolName: String) -> LocalSendSenderInfo {
         LocalSendSenderInfo(
             alias: "MoLive (\(UIDevice.current.name))",
-            version: "2.1",
+            version: "2.0",
             deviceModel: UIDevice.current.model,
             deviceType: "mobile",
             fingerprint: clientFingerprint,
@@ -431,42 +515,83 @@ final class LocalSendManager: ObservableObject {
         )
     }
 
-    nonisolated private func probeHost(ip: String, port: Int, preferredProtocol: String) async -> LocalSendDevice? {
+    /// 先 GET /api/localsend/v2/info（最纯粹零参数兼容全版本），再兜底 POST /api/localsend/v2/register
+    nonisolated private func probeHost(
+        ip: String,
+        port: Int,
+        preferredProtocol: String,
+        useManualTimeout: Bool
+    ) async -> ProbeOutcome {
+        let session = useManualTimeout ? manualSession : scanSession
         let schemes = preferredProtocol == "http" ? ["http", "https"] : ["https", "http"]
-        let sender = await MainActor.run { self.makeSenderInfo(protocolName: preferredProtocol) }
-        let body = try? JSONEncoder().encode(sender)
+        var errors: [String] = []
 
         for scheme in schemes {
-            guard let url = URL(string: "\(scheme)://\(ip):\(port)/api/localsend/v2/register") else { continue }
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = body
+            // 1) GET /api/localsend/v2/info
+            if let infoURL = URL(string: "\(scheme)://\(ip):\(port)/api/localsend/v2/info") {
+                var getReq = URLRequest(url: infoURL)
+                getReq.httpMethod = "GET"
+                do {
+                    let (data, resp) = try await session.data(for: getReq)
+                    if let http = resp as? HTTPURLResponse {
+                        if (200...299).contains(http.statusCode),
+                           let info = try? JSONDecoder().decode(LocalSendRegisterResponse.self, from: data) {
+                            let device = LocalSendDevice(
+                                ip: ip,
+                                port: info.port ?? port,
+                                alias: info.alias ?? ip,
+                                deviceModel: info.deviceModel ?? "LocalSend",
+                                deviceType: info.deviceType ?? "mobile",
+                                protocolName: scheme,
+                                fingerprint: info.fingerprint ?? "\(ip):\(port)",
+                                isOnline: true,
+                                isSaved: false
+                            )
+                            return ProbeOutcome(device: device, detail: "OK")
+                        }
+                        errors.append("\(scheme.uppercased()) info HTTP \(http.statusCode)")
+                    }
+                } catch {
+                    let nsErr = error as NSError
+                    errors.append("\(scheme.uppercased()) info 错(\(nsErr.code)): \(nsErr.localizedDescription)")
+                }
+            }
 
-            do {
-                let (data, resp) = try await probeSession.data(for: req)
-                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                    continue
+            // 2) POST /api/localsend/v2/register
+            if let regURL = URL(string: "\(scheme)://\(ip):\(port)/api/localsend/v2/register") {
+                let sender = await MainActor.run { self.makeSenderInfo(protocolName: scheme) }
+                var postReq = URLRequest(url: regURL)
+                postReq.httpMethod = "POST"
+                postReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                postReq.httpBody = try? JSONEncoder().encode(sender)
+                do {
+                    let (data, resp) = try await session.data(for: postReq)
+                    if let http = resp as? HTTPURLResponse {
+                        if (200...299).contains(http.statusCode),
+                           let info = try? JSONDecoder().decode(LocalSendRegisterResponse.self, from: data) {
+                            let device = LocalSendDevice(
+                                ip: ip,
+                                port: info.port ?? port,
+                                alias: info.alias ?? ip,
+                                deviceModel: info.deviceModel ?? "LocalSend",
+                                deviceType: info.deviceType ?? "mobile",
+                                protocolName: scheme,
+                                fingerprint: info.fingerprint ?? "\(ip):\(port)",
+                                isOnline: true,
+                                isSaved: false
+                            )
+                            return ProbeOutcome(device: device, detail: "OK")
+                        }
+                        errors.append("\(scheme.uppercased()) register HTTP \(http.statusCode)")
+                    }
+                } catch {
+                    let nsErr = error as NSError
+                    errors.append("\(scheme.uppercased()) register 错(\(nsErr.code)): \(nsErr.localizedDescription)")
                 }
-                if let info = try? JSONDecoder().decode(LocalSendRegisterResponse.self, from: data) {
-                    return LocalSendDevice(
-                        ip: ip,
-                        port: info.port ?? port,
-                        alias: info.alias ?? ip,
-                        deviceModel: info.deviceModel ?? "LocalSend",
-                        deviceType: info.deviceType ?? "desktop",
-                        protocolName: info.protocol ?? scheme,
-                        fingerprint: info.fingerprint ?? "\(ip):\(port)",
-                        isOnline: true,
-                        isSaved: false
-                    )
-                }
-            } catch {
-                // HTTPS 连不上时自动尝试 HTTP
-                continue
             }
         }
-        return nil
+
+        return ProbeOutcome(device: nil, detail: errors.joined(separator: " ; "))
     }
 
     private func upsertDevice(_ incoming: LocalSendDevice, preserveSaved: Bool) {
@@ -525,8 +650,11 @@ final class LocalSendManager: ObservableObject {
             let addrFamily = interface.ifa_addr.pointee.sa_family
             guard addrFamily == UInt8(AF_INET) else { continue }
             let name = String(cString: interface.ifa_name)
-            // iPhone Wi-Fi 通常为 en0；若为热点/有线适配器兜底其他非 lo0 接口
-            guard name == "en0" || (address == nil && name != "lo0" && !name.hasPrefix("pdp_ip")) else { continue }
+            // 严格优先 en0（Wi-Fi），排除 lo0 / utun(VPN) / pdp_ip(蜂窝)
+            guard name == "en0"
+                    || (address == nil && name != "lo0" && !name.hasPrefix("pdp_ip") && !name.hasPrefix("utun")) else {
+                continue
+            }
 
             var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             if getnameinfo(
