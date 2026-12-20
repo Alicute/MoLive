@@ -2,6 +2,7 @@ import Foundation
 import Photos
 import AVFoundation
 import UIKit
+import CoreImage
 import UniformTypeIdentifiers
 
 extension Converter {
@@ -30,14 +31,25 @@ extension Converter {
         
         return livePhoto
     }
-    
-    func buildMotionJPEGData(photoURL: URL, videoURL: URL) async throws -> Data {
-        // 1. 单次编码成高质量 JPEG 到内存（消除原先的二次编解码和多次磁盘读写）
-        let encodedJPEGData: Data = try autoreleasepool {
+
+    /// 将任意静态图片文件编码为物理摆正的高质量 JPEG，完整保留拍摄时间/GPS/相机参数
+    func encodeOrientedJPEGData(from photoURL: URL) throws -> Data {
+        return try autoreleasepool {
             guard let imageSource = CGImageSourceCreateWithURL(photoURL as CFURL, nil),
-                  let imageProperties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [String: Any],
-                  let imageRef = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
+                  let rawProperties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as? [String: Any],
+                  let sourceCGImage = CGImageSourceCreateImageAtIndex(imageSource, 0, nil) else {
                 throw ConversionError.conversionFailed
+            }
+
+            let rawOrientation = (rawProperties[kCGImagePropertyOrientation as String] as? Int)
+                ?? ((rawProperties[kCGImagePropertyTIFFDictionary as String] as? [String: Any])?[kCGImagePropertyTIFFOrientation as String] as? Int)
+                ?? 1
+
+            let orientedCGImage: CGImage
+            if rawOrientation != 1, let rotated = Self.bakeOrientation(sourceCGImage, exifOrientation: rawOrientation) {
+                orientedCGImage = rotated
+            } else {
+                orientedCGImage = sourceCGImage
             }
 
             let mutableData = NSMutableData()
@@ -50,21 +62,49 @@ extension Converter {
                 throw ConversionError.conversionFailed
             }
 
-            var finalProperties = imageProperties
+            var finalProperties = rawProperties
             finalProperties[kCGImageDestinationLossyCompressionQuality as String] = 1.0
+            // 像素已经物理摆正，所有方向标签统一归 1，防止二次旋转
+            finalProperties[kCGImagePropertyOrientation as String] = 1
+            if var tiff = finalProperties[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
+                tiff[kCGImagePropertyTIFFOrientation as String] = 1
+                finalProperties[kCGImagePropertyTIFFDictionary as String] = tiff
+            }
+            // 更新尺寸属性匹配旋转后像素宽高
+            finalProperties[kCGImagePropertyPixelWidth as String] = orientedCGImage.width
+            finalProperties[kCGImagePropertyPixelHeight as String] = orientedCGImage.height
+            if var exif = finalProperties[kCGImagePropertyExifDictionary as String] as? [String: Any] {
+                exif[kCGImagePropertyExifPixelXDimension as String] = orientedCGImage.width
+                exif[kCGImagePropertyExifPixelYDimension as String] = orientedCGImage.height
+                finalProperties[kCGImagePropertyExifDictionary as String] = exif
+            }
 
-            CGImageDestinationAddImage(destination, imageRef, finalProperties as CFDictionary)
+            CGImageDestinationAddImage(destination, orientedCGImage, finalProperties as CFDictionary)
             guard CGImageDestinationFinalize(destination) else {
                 throw ConversionError.conversionFailed
             }
 
             return mutableData as Data
         }
+    }
 
-        // 2. 处理视频数据为 MP4
+    /// 按 EXIF Orientation (1...8) 将像素物理旋转到直立状态，保留原色彩空间（如 Display P3）
+    private static func bakeOrientation(_ cgImage: CGImage, exifOrientation: Int) -> CGImage? {
+        guard (2...8).contains(exifOrientation) else { return cgImage }
+        let ciImage = CIImage(cgImage: cgImage).oriented(forExifOrientation: Int32(exifOrientation))
+        let colorSpace = cgImage.colorSpace ?? CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        let context = CIContext(options: [.workingColorSpace: colorSpace, .outputColorSpace: colorSpace])
+        return context.createCGImage(ciImage, from: ciImage.extent, format: .RGBA8, colorSpace: colorSpace)
+    }
+
+    func buildMotionJPEGData(photoURL: URL, videoURL: URL) async throws -> Data {
+        // 1. 单次编码成物理摆正的高质量 JPEG，完整保留拍摄时间/GPS/机型
+        let encodedJPEGData = try encodeOrientedJPEGData(from: photoURL)
+
+        // 2. 无损封装视频数据为 MP4
         let videoData = try await processVideoForMotionJPEG(from: videoURL)
 
-        // 3. 在内存中剥离原有 XMP 并注入小米 EXIF + XMP，随后拼接视频
+        // 3. 将小米 0x8897=1 直接合并写入原图唯一的 EXIF 段（不制造双 EXIF），并写入 XMP MicroVideoOffset
         var finalData = injectXiaomiMetadata(into: encodedJPEGData, offset: videoData.count)
         finalData.append(videoData)
         return finalData
@@ -216,7 +256,7 @@ extension Converter {
         return nil
     }
     
-    /// 在内存中为 JPEG 注入小米动态照片 EXIF 0x8897 和 XMP MicroVideoOffset，不进行二次图片重编码
+    /// 合并单 EXIF（把小米 Tag 0x8897=1 写进原图唯一 EXIF 段，完整保留拍摄时间/GPS/机型/方向）并插入 XMP MicroVideoOffset
     private func injectXiaomiMetadata(into jpegData: Data, offset: Int) -> Data {
         let xmpString = """
         <?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>
@@ -243,20 +283,237 @@ extension Converter {
         xmpSegment.append(xmpIdentifierData)
         xmpSegment.append(xmpData)
 
-        // 创建小米标识 EXIF 段 (Tag 0x8897 = 1)
+        let stripped = stripXmpSegments(from: jpegData)
+        guard stripped.count >= 2 else { return stripped }
+
+        // 优先将 0x8897=1 直接合并写入原图唯一的 EXIF 段，并紧随其后插入 XMP
+        if let merged = mergeXiaomiExifTagAndXmp(in: stripped, xmpSegment: xmpSegment) {
+            return merged
+        }
+
+        // 极端兜底：仅当原图完全无 EXIF 段时才创建最小 EXIF 段
+        let fallbackExif = makeMinimalXiaomiExifSegment()
+        var newData = Data()
+        newData.reserveCapacity(stripped.count + fallbackExif.count + xmpSegment.count)
+        newData.append(stripped.prefix(2))
+        newData.append(fallbackExif)
+        newData.append(xmpSegment)
+        newData.append(stripped.dropFirst(2))
+        return newData
+    }
+
+    /// 定位 JPEG 中原有的唯一 EXIF APP1 段，原地向其 ExifIFD 合并追加小米 Tag 0x8897=1，并紧贴其后插入 XMP 段
+    private func mergeXiaomiExifTagAndXmp(in jpeg: Data, xmpSegment: Data) -> Data? {
+        let exifHeader = Array("Exif\0\0".utf8)
+        guard jpeg.count > 4, jpeg[0] == 0xFF, jpeg[1] == 0xD8 else { return nil }
+
+        var index = 2
+        while index + 3 < jpeg.count {
+            guard jpeg[index] == 0xFF else { return nil }
+            let marker = jpeg[index + 1]
+            if marker == 0xDA || marker == 0xD9 { return nil }
+            if marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7) {
+                index += 2
+                continue
+            }
+
+            let segLen = Int(jpeg[index + 2]) << 8 | Int(jpeg[index + 3])
+            let segEnd = index + 2 + segLen
+            guard segLen >= 2, segEnd <= jpeg.count else { return nil }
+
+            let payloadStart = index + 4
+            if marker == 0xE1,
+               payloadStart + 6 <= segEnd,
+               jpeg[payloadStart..<(payloadStart + 6)].elementsEqual(exifHeader) {
+                let tiffData = Data(jpeg[(payloadStart + 6)..<segEnd])
+                guard let patchedTiff = patchTiffAddExifTag8897(tiffData),
+                      2 + 6 + patchedTiff.count <= 0xFFFF else {
+                    return nil
+                }
+                let newSegLen = 2 + 6 + patchedTiff.count
+                var output = Data()
+                output.reserveCapacity(jpeg.count + (patchedTiff.count - tiffData.count) + xmpSegment.count)
+                output.append(jpeg[0..<index])
+                output.append(contentsOf: [0xFF, 0xE1, UInt8(newSegLen >> 8), UInt8(newSegLen & 0xFF)])
+                output.append(contentsOf: exifHeader)
+                output.append(patchedTiff)
+                output.append(xmpSegment)
+                output.append(jpeg[segEnd...])
+                return output
+            }
+
+            index = segEnd
+        }
+        return nil
+    }
+
+    /// 在不破坏原 TIFF 内部任何偏移的前提下，于末尾追加新 ExifIFD 表（含原全部条目 + Tag 0x8897=1）并改写 IFD0 的 0x8769 指针
+    private func patchTiffAddExifTag8897(_ tiff: Data) -> Data? {
+        guard tiff.count >= 8 else { return nil }
+        let isBigEndian: Bool
+        if tiff[0] == 0x4D && tiff[1] == 0x4D {
+            isBigEndian = true
+        } else if tiff[0] == 0x49 && tiff[1] == 0x49 {
+            isBigEndian = false
+        } else {
+            return nil
+        }
+
+        func readU16(_ buf: Data, _ off: Int) -> UInt16 {
+            if isBigEndian {
+                return (UInt16(buf[off]) << 8) | UInt16(buf[off + 1])
+            } else {
+                return UInt16(buf[off]) | (UInt16(buf[off + 1]) << 8)
+            }
+        }
+        func readU32(_ buf: Data, _ off: Int) -> UInt32 {
+            if isBigEndian {
+                return (UInt32(buf[off]) << 24) | (UInt32(buf[off + 1]) << 16)
+                    | (UInt32(buf[off + 2]) << 8) | UInt32(buf[off + 3])
+            } else {
+                return UInt32(buf[off]) | (UInt32(buf[off + 1]) << 8)
+                    | (UInt32(buf[off + 2]) << 16) | (UInt32(buf[off + 3]) << 24)
+            }
+        }
+        func writeU16(_ buf: inout Data, _ val: UInt16) {
+            if isBigEndian {
+                buf.append(UInt8(val >> 8))
+                buf.append(UInt8(val & 0xFF))
+            } else {
+                buf.append(UInt8(val & 0xFF))
+                buf.append(UInt8(val >> 8))
+            }
+        }
+        func writeU32(_ buf: inout Data, _ val: UInt32) {
+            if isBigEndian {
+                buf.append(contentsOf: [
+                    UInt8((val >> 24) & 0xFF), UInt8((val >> 16) & 0xFF),
+                    UInt8((val >> 8) & 0xFF), UInt8(val & 0xFF)
+                ])
+            } else {
+                buf.append(contentsOf: [
+                    UInt8(val & 0xFF), UInt8((val >> 8) & 0xFF),
+                    UInt8((val >> 16) & 0xFF), UInt8((val >> 24) & 0xFF)
+                ])
+            }
+        }
+        func patchU32(_ buf: inout Data, at off: Int, _ val: UInt32) {
+            if isBigEndian {
+                buf[off] = UInt8((val >> 24) & 0xFF)
+                buf[off + 1] = UInt8((val >> 16) & 0xFF)
+                buf[off + 2] = UInt8((val >> 8) & 0xFF)
+                buf[off + 3] = UInt8(val & 0xFF)
+            } else {
+                buf[off] = UInt8(val & 0xFF)
+                buf[off + 1] = UInt8((val >> 8) & 0xFF)
+                buf[off + 2] = UInt8((val >> 16) & 0xFF)
+                buf[off + 3] = UInt8((val >> 24) & 0xFF)
+            }
+        }
+
+        guard readU16(tiff, 2) == 42 else { return nil }
+        let ifd0Offset = Int(readU32(tiff, 4))
+        guard ifd0Offset >= 8, ifd0Offset + 2 <= tiff.count else { return nil }
+
+        let ifd0Count = Int(readU16(tiff, ifd0Offset))
+        let ifd0End = ifd0Offset + 2 + ifd0Count * 12 + 4
+        guard ifd0End <= tiff.count else { return nil }
+
+        // 构造 Tag 0x8897 (TYPE=BYTE(1), COUNT=1, VALUE=1) 的 12 字节条目
+        var tag8897Entry = Data()
+        writeU16(&tag8897Entry, 0x8897)
+        writeU16(&tag8897Entry, 1) // BYTE
+        writeU32(&tag8897Entry, 1) // count = 1
+        tag8897Entry.append(contentsOf: [0x01, 0x00, 0x00, 0x00]) // inline value = 1
+
+        // 查找 IFD0 中的 ExifIFD 指针 (Tag 0x8769)
+        var exifPointerEntryOffset: Int?
+        var oldExifIFDOffset: Int?
+        for i in 0..<ifd0Count {
+            let entryOff = ifd0Offset + 2 + i * 12
+            let tag = readU16(tiff, entryOff)
+            if tag == 0x8769 {
+                exifPointerEntryOffset = entryOff
+                oldExifIFDOffset = Int(readU32(tiff, entryOff + 8))
+                break
+            }
+        }
+
+        var patched = tiff
+        // 4 字节对齐新写入区
+        while patched.count % 2 != 0 { patched.append(0) }
+
+        if let ptrOff = exifPointerEntryOffset,
+           let oldExifOff = oldExifIFDOffset,
+           oldExifOff >= 8, oldExifOff + 2 <= tiff.count {
+            let oldExifCount = Int(readU16(tiff, oldExifOff))
+            let oldExifEnd = oldExifOff + 2 + oldExifCount * 12 + 4
+            guard oldExifEnd <= tiff.count else { return nil }
+
+            var entries: [(tag: UInt16, raw: Data)] = []
+            entries.reserveCapacity(oldExifCount + 1)
+            for i in 0..<oldExifCount {
+                let eOff = oldExifOff + 2 + i * 12
+                let t = readU16(tiff, eOff)
+                if t == 0x8897 { continue } // 去重替换为最新值
+                entries.append((t, Data(tiff[eOff..<(eOff + 12)])))
+            }
+            entries.append((0x8897, tag8897Entry))
+            entries.sort { $0.tag < $1.tag }
+
+            let nextIFD = readU32(tiff, oldExifOff + 2 + oldExifCount * 12)
+            let newExifOff = UInt32(patched.count)
+
+            writeU16(&patched, UInt16(entries.count))
+            for entry in entries {
+                patched.append(entry.raw)
+            }
+            writeU32(&patched, nextIFD)
+
+            // 将 IFD0 中 0x8769 指针更新为新 ExifIFD 偏移量
+            patchU32(&patched, at: ptrOff + 8, newExifOff)
+            return patched
+        } else {
+            // 原图 IFD0 没有 ExifIFD 指针：在末尾同时新建 IFD0（复制原条目+0x8769）与 ExifIFD（含 0x8897）
+            let newExifOff = UInt32(patched.count)
+            writeU16(&patched, 1)
+            patched.append(tag8897Entry)
+            writeU32(&patched, 0)
+
+            var exifPtrEntry = Data()
+            writeU16(&exifPtrEntry, 0x8769)
+            writeU16(&exifPtrEntry, 4) // LONG
+            writeU32(&exifPtrEntry, 1)
+            writeU32(&exifPtrEntry, newExifOff)
+
+            var ifd0Entries: [(tag: UInt16, raw: Data)] = []
+            for i in 0..<ifd0Count {
+                let eOff = ifd0Offset + 2 + i * 12
+                let t = readU16(tiff, eOff)
+                if t == 0x8769 { continue }
+                ifd0Entries.append((t, Data(tiff[eOff..<(eOff + 12)])))
+            }
+            ifd0Entries.append((0x8769, exifPtrEntry))
+            ifd0Entries.sort { $0.tag < $1.tag }
+
+            let nextIFD0 = readU32(tiff, ifd0Offset + 2 + ifd0Count * 12)
+            let newIFD0Off = UInt32(patched.count)
+            writeU16(&patched, UInt16(ifd0Entries.count))
+            for entry in ifd0Entries {
+                patched.append(entry.raw)
+            }
+            writeU32(&patched, nextIFD0)
+
+            patchU32(&patched, at: 4, newIFD0Off)
+            return patched
+        }
+    }
+
+    private func makeMinimalXiaomiExifSegment() -> Data {
         var exifData = Data()
-        exifData.append(contentsOf: [0x4D, 0x4D]) // MM
-        exifData.append(contentsOf: [0x00, 0x2A]) // TIFF
-        let ifd0Offset: UInt32 = 8
-        exifData.append(contentsOf: [
-            UInt8(ifd0Offset >> 24), UInt8(ifd0Offset >> 16), UInt8(ifd0Offset >> 8), UInt8(ifd0Offset)
-        ])
-        let exifIFDOffset: UInt32 = 26
+        exifData.append(contentsOf: [0x4D, 0x4D, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08])
         exifData.append(contentsOf: [0x00, 0x01])
-        exifData.append(contentsOf: [0x87, 0x69, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01])
-        exifData.append(contentsOf: [
-            UInt8(exifIFDOffset >> 24), UInt8(exifIFDOffset >> 16), UInt8(exifIFDOffset >> 8), UInt8(exifIFDOffset)
-        ])
+        exifData.append(contentsOf: [0x87, 0x69, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1A])
         exifData.append(contentsOf: [0x00, 0x00, 0x00, 0x00])
         exifData.append(contentsOf: [0x00, 0x01])
         exifData.append(contentsOf: [0x88, 0x97, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00])
@@ -267,20 +524,7 @@ extension Converter {
         exifSegment.append(contentsOf: [UInt8(exifLength >> 8), UInt8(exifLength & 0xFF)])
         exifSegment.append(Data("Exif\0\0".utf8))
         exifSegment.append(exifData)
-
-        var stripped = stripXmpSegments(from: jpegData)
-        guard stripped.count >= 2 else { return stripped }
-
-        let jpegHeader = stripped.prefix(2)
-        stripped.removeFirst(2)
-
-        var newData = Data()
-        newData.reserveCapacity(jpegHeader.count + exifSegment.count + xmpSegment.count + stripped.count)
-        newData.append(jpegHeader)
-        newData.append(exifSegment)
-        newData.append(xmpSegment)
-        newData.append(stripped)
-        return newData
+        return exifSegment
     }
     
     // 移除 JPEG 里已有的 APP1 XMP 段（原图可能自带 Apple XMP），其余段原样保留
