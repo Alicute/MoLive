@@ -45,7 +45,7 @@ class LiveToMotionJPEGConverter {
 
         switch entry.kind {
         case .livePhoto:
-            let baseName = Self.baseFileName(for: asset, fallbackPrefix: "MVIMG")
+            let baseName = Self.baseFileName(for: asset, isVideo: false, fallbackPrefix: "MVIMG", creationDate: creationDate)
             let data = try await convertToData(from: item)
             return ExportedMediaPayload(
                 content: .memory(data),
@@ -111,15 +111,16 @@ class LiveToMotionJPEGConverter {
         if let asset,
            let resource = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .fullSizePhoto })
             ?? PHAssetResource.assetResources(for: asset).first(where: { $0.type == .photo }) {
-            let origName = resource.originalFilename
-            let baseName = (origName as NSString).deletingPathExtension
-            let origExt = (origName as NSString).pathExtension.lowercased()
+            // 文件内容优先导出编辑成片，但文件名基名始终从原始 .photo 资源取真实编号，彻底避免 FullSizeRender
+            let baseName = Self.baseFileName(for: asset, isVideo: false, fallbackPrefix: "IMG", creationDate: creationDate)
+            let rawExt = (resource.originalFilename as NSString).pathExtension.lowercased()
+            let normalizedExt = (rawExt == "jpeg" || rawExt.isEmpty) ? "jpg" : rawExt
             let tempDir = try Converter.shared.createTempDirectory(prefix: "StaticPhotoExport")
-            let rawURL = tempDir.appendingPathComponent(origName.isEmpty ? "photo.\(origExt.isEmpty ? "jpg" : origExt)" : origName)
+            let rawURL = tempDir.appendingPathComponent("\(baseName).\(normalizedExt)")
 
             do {
                 try await writeAssetResource(resource, to: rawURL)
-                let isHeic = origExt == "heic" || origExt == "heif"
+                let isHeic = normalizedExt == "heic" || normalizedExt == "heif"
                 if convertHeicToJpeg && isHeic {
                     defer { try? FileManager.default.removeItem(at: tempDir) }
                     let jpgData = try Converter.shared.encodeOrientedJPEGData(from: rawURL)
@@ -133,8 +134,8 @@ class LiveToMotionJPEGConverter {
 
                 return ExportedMediaPayload(
                     content: .temporaryFile(rawURL),
-                    fileName: origName.isEmpty ? "\(baseName).\(origExt.isEmpty ? "jpg" : origExt)" : origName,
-                    mimeType: Self.mimeType(forExtension: origExt),
+                    fileName: "\(baseName).\(normalizedExt)",
+                    mimeType: Self.mimeType(forExtension: normalizedExt),
                     creationDate: creationDate
                 )
             } catch {
@@ -166,9 +167,10 @@ class LiveToMotionJPEGConverter {
         if let asset,
            let resource = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .fullSizeVideo })
             ?? PHAssetResource.assetResources(for: asset).first(where: { $0.type == .video }) {
-            let origName = resource.originalFilename
-            let ext = (origName as NSString).pathExtension.lowercased()
-            let finalName = origName.isEmpty ? "VID_\(UUID().uuidString.prefix(8)).mov" : origName
+            let baseName = Self.baseFileName(for: asset, isVideo: true, fallbackPrefix: "VID", creationDate: creationDate)
+            let rawExt = (resource.originalFilename as NSString).pathExtension.lowercased()
+            let ext = rawExt.isEmpty ? "mov" : rawExt
+            let finalName = "\(baseName).\(ext)"
             let tempDir = try Converter.shared.createTempDirectory(prefix: "VideoExport")
             let videoURL = tempDir.appendingPathComponent(finalName)
 
@@ -216,13 +218,35 @@ class LiveToMotionJPEGConverter {
         }
     }
 
-    private static func baseFileName(for asset: PHAsset?, fallbackPrefix: String) -> String {
-        if let asset,
-           let resource = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .photo })
-            ?? PHAssetResource.assetResources(for: asset).first {
-            let base = (resource.originalFilename as NSString).deletingPathExtension
-            if !base.isEmpty { return base }
+    private static func baseFileName(
+        for asset: PHAsset?,
+        isVideo: Bool,
+        fallbackPrefix: String,
+        creationDate: Date?
+    ) -> String {
+        if let asset {
+            let resources = PHAssetResource.assetResources(for: asset)
+            let primaryType: PHAssetResourceType = isVideo ? .video : .photo
+            let candidates = [
+                resources.first(where: { $0.type == primaryType }),
+                resources.first
+            ].compactMap { $0 }
+
+            for resource in candidates {
+                let base = (resource.originalFilename as NSString).deletingPathExtension
+                if !base.isEmpty && !base.lowercased().hasPrefix("fullsizerender") {
+                    return base
+                }
+            }
         }
+
+        if let creationDate {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyyMMdd_HHmmss"
+            return "\(fallbackPrefix)_\(formatter.string(from: creationDate))"
+        }
+
         return "\(fallbackPrefix)_\(UUID().uuidString.prefix(8))"
     }
 
