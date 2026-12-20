@@ -9,6 +9,7 @@ import SwiftUI
 import PhotosUI
 import Photos
 import UIKit
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject private var permissionManager: PermissionManager
@@ -29,7 +30,7 @@ struct ContentView: View {
                 } else if permissionManager.photoLibraryPermissionStatus == .denied {
                     PermissionDeniedView()
                 } else {
-                    VStack(spacing: 14) {
+                    VStack(spacing: 12) {
                         Picker("转换模式", selection: $conversionState.convertMode) {
                             Text(ConvertMode.liveToMotionJPEG.title).tag(ConvertMode.liveToMotionJPEG)
                             Text(ConvertMode.motionJPEGToLive.title).tag(ConvertMode.motionJPEGToLive)
@@ -82,7 +83,7 @@ struct ContentView: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(.green)
-                            .disabled(conversionState.selectedEntries.isEmpty || conversionState.isConverting)
+                            .disabled(conversionState.filteredEntries.isEmpty || conversionState.isConverting)
 
                             if conversionState.isConverting {
                                 Button(role: .destructive) {
@@ -107,14 +108,17 @@ struct ContentView: View {
             .sheet(isPresented: $showingLocalSendSheet) {
                 LocalSendDeviceSheet(
                     manager: localSend,
-                    saveLocalCopy: $conversionState.saveLocalCopyWhenSending
+                    saveLocalCopy: $conversionState.saveLocalCopyWhenSending,
+                    convertStaticHeicToJpeg: $conversionState.convertStaticHeicToJpeg
                 )
             }
             .photosPicker(
                 isPresented: $showingPhotoPicker,
                 selection: $conversionState.selectedItems,
                 maxSelectionCount: nil,
-                matching: conversionState.convertMode == .motionJPEGToLive ? .images : .livePhotos,
+                matching: conversionState.convertMode == .motionJPEGToLive
+                    ? .images
+                    : .any(of: [.images, .videos]),
                 photoLibrary: .shared()
             )
             .fileImporter(
@@ -136,13 +140,15 @@ struct ContentView: View {
     }
 
     private var actionButtonTitle: String {
+        let countToProcess = conversionState.filteredEntries.count
+        let countSuffix = countToProcess > 0 ? " \(countToProcess)项" : ""
         if conversionState.convertMode == .liveToMotionJPEG, localSend.hasSelectedDevices {
-            let count = localSend.selectedDevices.count
+            let devCount = localSend.selectedDevices.count
             return conversionState.saveLocalCopyWhenSending
-                ? "转换并直传(\(count)台)+存本地"
-                : "转换并直传(\(count)台 · 0落盘)"
+                ? "处理并直传\(countSuffix)（\(devCount)台+本地）"
+                : "处理并直传\(countSuffix)（\(devCount)台 · 0落盘）"
         }
-        return "开始转换"
+        return "开始转换\(countSuffix)"
     }
 
     private var actionButtonIcon: String {
@@ -169,8 +175,8 @@ struct ContentView: View {
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                         Text(conversionState.saveLocalCopyWhenSending
-                             ? "转换后直传目标设备，并同时存本机文件"
-                             : "转换后直接推送，本机不占存储空间")
+                             ? "实况转小米动态、静态/视频自动分流，并存本机"
+                             : "实况转小米动态、静态/视频自动分流，本机 0 落盘")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
@@ -198,25 +204,62 @@ struct ContentView: View {
         .padding(.horizontal)
     }
 
-    /// 选图后瞬间建立轻量索引，不再全量拉取原图 Data 解码，500 张实况秒开显示
+    /// 选图后批量一次性查询 PHAsset 元信息（毫秒级识别实况/静态/视频），不预加载任何原图数据
     private func syncSelectedPhotoLibraryItems(_ items: [PhotosPickerItem]) {
         guard permissionManager.photoLibraryPermissionStatus == .authorized
                 || permissionManager.photoLibraryPermissionStatus == .limited else {
             return
         }
 
-        // 保留已有的文件导入项，更新相册项
         let fileEntries = conversionState.selectedEntries.filter {
             if case .file = $0.source { return true }
             return false
         }
 
+        // 批量查一次 PHAsset，几百张耗时仅 2~5ms
+        let identifiers = items.compactMap(\.itemIdentifier)
+        var assetMap: [String: PHAsset] = [:]
+        if !identifiers.isEmpty {
+            let fetchResult = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
+            fetchResult.enumerateObjects { asset, _, _ in
+                assetMap[asset.localIdentifier] = asset
+            }
+        }
+
         let libraryEntries: [SelectedPhotoEntry] = items.enumerated().map { index, item in
             let stableID = item.itemIdentifier ?? "picker_\(index)"
+            let asset = item.itemIdentifier.flatMap { assetMap[$0] }
+            let kind: MediaEntryKind
+            let duration: TimeInterval?
+
+            if let asset {
+                if asset.mediaType == .video {
+                    kind = .video
+                    duration = asset.duration
+                } else if asset.mediaSubtypes.contains(.photoLive) {
+                    kind = .livePhoto
+                    duration = nil
+                } else {
+                    kind = .staticPhoto
+                    duration = nil
+                }
+            } else if item.supportedContentTypes.contains(where: { $0.conforms(to: .livePhoto) }) {
+                kind = .livePhoto
+                duration = nil
+            } else if item.supportedContentTypes.contains(where: { $0.conforms(to: .movie) || $0.conforms(to: .video) }) {
+                kind = .video
+                duration = nil
+            } else {
+                kind = .staticPhoto
+                duration = nil
+            }
+
             return SelectedPhotoEntry(
                 id: stableID,
                 source: .photoLibrary(item: item, assetIdentifier: item.itemIdentifier),
-                displayName: nil
+                displayName: nil,
+                kind: kind,
+                duration: duration
             )
         }
 
@@ -249,7 +292,9 @@ struct ContentView: View {
                 newEntries.append(SelectedPhotoEntry(
                     id: "file_\(tempURL.lastPathComponent)",
                     source: .file(url: tempURL),
-                    displayName: url.lastPathComponent
+                    displayName: url.lastPathComponent,
+                    kind: .staticPhoto,
+                    duration: nil
                 ))
             } catch {
                 print("复制文件失败：\(error.localizedDescription)")
@@ -264,14 +309,13 @@ struct ContentView: View {
     }
 
     private func convertPhotos() async {
-        let entries = conversionState.selectedEntries
+        let entries = conversionState.filteredEntries
         guard !entries.isEmpty else { return }
 
         conversionState.isConverting = true
         conversionState.conversionProgress = 0
         conversionState.conversionStatusText = "准备中..."
 
-        // 批量转换/直传期间保持屏幕常亮，防止锁屏导致局域网 Socket 中断
         UIApplication.shared.isIdleTimerDisabled = true
         defer {
             UIApplication.shared.isIdleTimerDisabled = false
@@ -286,7 +330,7 @@ struct ContentView: View {
         case .motionJPEGToLive:
             var savedCount = 0
             var failures: [String] = []
-            var failedIDs = Set<String>()
+            var succeededIDs = Set<String>()
 
             for (index, entry) in entries.enumerated() {
                 if Task.isCancelled { break }
@@ -296,14 +340,14 @@ struct ContentView: View {
                     defer { try? FileManager.default.removeItem(at: tempURL) }
                     try await MotionJPEGToLiveConverter.shared.convert(from: tempURL, albumTitle: folderName)
                     savedCount += 1
+                    succeededIDs.insert(entry.id)
                 } catch {
-                    failedIDs.insert(entry.id)
                     failures.append(error.localizedDescription)
                 }
                 conversionState.conversionProgress = Double(index + 1) / Double(entries.count)
             }
 
-            pruneSucceededEntries(keepingFailedIDs: failedIDs)
+            removeSucceededEntries(succeededIDs)
 
             showingAlert = true
             if failures.isEmpty {
@@ -316,15 +360,17 @@ struct ContentView: View {
             let targetDevices = localSend.selectedDevices
             let shouldSendLAN = !targetDevices.isEmpty
             let shouldSaveLocal = !shouldSendLAN || conversionState.saveLocalCopyWhenSending
+            let convertStaticHeic = conversionState.convertStaticHeicToJpeg
 
-            // 发送前先探活选中设备，刷新最新协议/在线状态
             if shouldSendLAN {
                 conversionState.conversionStatusText = "正在连接目标设备..."
                 await localSend.refreshSavedDevices()
             }
             let activeTargets = localSend.selectedDevices
 
-            var successCount = 0
+            var liveDone = 0
+            var staticDone = 0
+            var videoDone = 0
             var failures: [String] = []
             var succeededIDs = Set<String>()
             var cancelled = false
@@ -334,23 +380,30 @@ struct ContentView: View {
                     cancelled = true
                     break
                 }
-                guard case .photoLibrary(let item, _) = entry.source else { continue }
 
-                let baseName = originalBaseName(for: item)
-                let fileName = "\(baseName).jpg"
+                let actionLabel: String
+                switch entry.kind {
+                case .livePhoto: actionLabel = "转换实况"
+                case .staticPhoto: actionLabel = convertStaticHeic ? "处理静态图" : "读取原图"
+                case .video: actionLabel = "准备视频"
+                }
 
                 do {
-                    conversionState.conversionStatusText = "[\(index + 1)/\(entries.count)] 转换 \(fileName)"
-                    let motionData = try await LiveToMotionJPEGConverter.shared.convertToData(from: item)
+                    conversionState.conversionStatusText = "[\(index + 1)/\(entries.count)] \(actionLabel)..."
+                    let payload = try await LiveToMotionJPEGConverter.shared.exportEntry(
+                        entry,
+                        convertStaticHeicToJpeg: convertStaticHeic
+                    )
+                    defer { payload.cleanup() }
 
                     if shouldSendLAN {
                         let targetNames = activeTargets.map(\.alias).joined(separator: ", ")
-                        conversionState.conversionStatusText = "[\(index + 1)/\(entries.count)] 发送 \(fileName) → \(targetNames)"
+                        conversionState.conversionStatusText = "[\(index + 1)/\(entries.count)] 发送 \(payload.fileName) → \(targetNames)"
 
                         try await withThrowingTaskGroup(of: Void.self) { group in
                             for device in activeTargets {
                                 group.addTask {
-                                    try await localSend.sendFile(data: motionData, fileName: fileName, to: device)
+                                    try await localSend.sendPayload(payload, to: device)
                                 }
                             }
                             try await group.waitForAll()
@@ -358,13 +411,17 @@ struct ContentView: View {
                     }
 
                     if shouldSaveLocal {
-                        try saveDataToDocuments(motionData, baseName: baseName, folder: folderName)
+                        try savePayloadToDocuments(payload, folder: folderName)
                     }
 
-                    successCount += 1
+                    switch entry.kind {
+                    case .livePhoto: liveDone += 1
+                    case .staticPhoto: staticDone += 1
+                    case .video: videoDone += 1
+                    }
                     succeededIDs.insert(entry.id)
                 } catch {
-                    failures.append("\(fileName): \(error.localizedDescription)")
+                    failures.append(error.localizedDescription)
                 }
 
                 conversionState.conversionProgress = Double(index + 1) / Double(entries.count)
@@ -372,18 +429,25 @@ struct ContentView: View {
 
             removeSucceededEntries(succeededIDs)
 
+            let totalDone = liveDone + staticDone + videoDone
+            var breakdown: [String] = []
+            if liveDone > 0 { breakdown.append("实况 \(liveDone)") }
+            if staticDone > 0 { breakdown.append("静态 \(staticDone)") }
+            if videoDone > 0 { breakdown.append("视频 \(videoDone)") }
+            let detailStr = breakdown.isEmpty ? "" : "（\(breakdown.joined(separator: " · "))）"
+
             showingAlert = true
             let prefix = cancelled ? "已手动停止。" : ""
             if failures.isEmpty {
                 if shouldSendLAN {
                     let targetNames = activeTargets.map(\.alias).joined(separator: "、")
                     let localNote = shouldSaveLocal ? "，并同时保存到本机「\(outputFolderName)/\(folderName)」" : "（本机 0 落盘）"
-                    alertMessage = "\(prefix)成功转换并直传 \(successCount) 张至「\(targetNames)」\(localNote)。"
+                    alertMessage = "\(prefix)成功直传 \(totalDone) 项\(detailStr)至「\(targetNames)」\(localNote)。"
                 } else {
-                    alertMessage = "\(prefix)已转换 \(successCount) 张，保存在「文件 → 我的 iPhone → \(outputFolderName)/\(folderName)」。"
+                    alertMessage = "\(prefix)已导出 \(totalDone) 项\(detailStr)，保存在「文件 → 我的 iPhone → \(outputFolderName)/\(folderName)」。"
                 }
             } else {
-                alertMessage = "\(prefix)成功 \(successCount) 张，失败 \(failures.count) 张（列表已仅保留失败项，可直接重试）。\n首条错误：\(failures[0])"
+                alertMessage = "\(prefix)成功 \(totalDone) 项\(detailStr)，失败 \(failures.count) 项（已保留未完成项，可直接重试）。\n首条错误：\(failures[0])"
             }
         }
     }
@@ -402,20 +466,6 @@ struct ContentView: View {
         }
     }
 
-    private func pruneSucceededEntries(keepingFailedIDs failedIDs: Set<String>) {
-        if failedIDs.isEmpty {
-            conversionState.reset()
-        } else {
-            let kept = conversionState.selectedEntries.filter { failedIDs.contains($0.id) }
-            conversionState.selectedEntries = kept
-            conversionState.selectedItems = kept.compactMap {
-                if case .photoLibrary(let item, _) = $0.source { return item }
-                return nil
-            }
-        }
-    }
-
-    /// MotionJPEG → Live 模式：转换阶段按需取出原始文件，避免选图阶段占满磁盘
     private func materializeMotionJPEGFile(for entry: SelectedPhotoEntry) async throws -> URL {
         switch entry.source {
         case .file(let url):
@@ -459,28 +509,36 @@ struct ContentView: View {
         return formatter.string(from: Date())
     }
 
-    private func originalBaseName(for item: PhotosPickerItem) -> String {
-        if let identifier = item.itemIdentifier,
-           let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject,
-           let resource = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .photo }) {
-            return (resource.originalFilename as NSString).deletingPathExtension
-        }
-        return "MVIMG_\(UUID().uuidString.prefix(8))"
-    }
-
-    private func saveDataToDocuments(_ data: Data, baseName: String, folder: String) throws {
+    private func savePayloadToDocuments(_ payload: ExportedMediaPayload, folder: String) throws {
         let fileManager = FileManager.default
         let documents = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let directory = documents.appendingPathComponent(folder, isDirectory: true)
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
 
-        var destination = directory.appendingPathComponent(baseName).appendingPathExtension("jpg")
+        let nsName = payload.fileName as NSString
+        let baseName = nsName.deletingPathExtension
+        let ext = nsName.pathExtension.isEmpty ? "jpg" : nsName.pathExtension
+
+        var destination = directory.appendingPathComponent(baseName).appendingPathExtension(ext)
         var suffix = 1
         while fileManager.fileExists(atPath: destination.path) {
-            destination = directory.appendingPathComponent("\(baseName)-\(suffix)").appendingPathExtension("jpg")
+            destination = directory.appendingPathComponent("\(baseName)-\(suffix)").appendingPathExtension(ext)
             suffix += 1
         }
-        try data.write(to: destination, options: [.atomic])
+
+        switch payload.content {
+        case .memory(let data):
+            try data.write(to: destination, options: [.atomic])
+        case .temporaryFile(let sourceURL):
+            try fileManager.copyItem(at: sourceURL, to: destination)
+        }
+
+        if let creationDate = payload.creationDate {
+            try? fileManager.setAttributes([
+                .creationDate: creationDate,
+                .modificationDate: creationDate
+            ], ofItemAtPath: destination.path)
+        }
     }
 }
 

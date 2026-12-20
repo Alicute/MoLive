@@ -149,11 +149,17 @@ private struct LocalSendRegisterResponse: Codable {
     let `protocol`: String?
 }
 
+private struct LocalSendFileTimestamps: Codable {
+    let modified: String?
+    let accessed: String?
+}
+
 private struct LocalSendFileMetadata: Codable {
     let id: String
     let fileName: String
     let size: Int
     let fileType: String
+    let metadata: LocalSendFileTimestamps?
 }
 
 private struct LocalSendPrepareRequest: Codable {
@@ -451,15 +457,32 @@ final class LocalSendManager: ObservableObject {
         persistState()
     }
 
-    /// 将单张已转换好的小米实况 Data 直接推送给指定 LocalSend 设备（0 落盘）
-    func sendFile(data: Data, fileName: String, to device: LocalSendDevice) async throws {
+    /// 统一发送入口：支持内存 Data（实况）与临时文件流式上传（静态原图 / 大视频），并同步拍摄时间戳
+    func sendPayload(_ payload: ExportedMediaPayload, to device: LocalSendDevice) async throws {
+        let fileSize: Int
+        switch payload.content {
+        case .memory(let data):
+            fileSize = data.count
+        case .temporaryFile(let url):
+            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+            fileSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
+        }
+
         let fileId = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).description
         let sender = makeSenderInfo(protocolName: device.protocolName)
+
+        var timestamps: LocalSendFileTimestamps?
+        if let date = payload.creationDate {
+            let iso = Self.iso8601String(from: date)
+            timestamps = LocalSendFileTimestamps(modified: iso, accessed: iso)
+        }
+
         let metadata = LocalSendFileMetadata(
             id: fileId,
-            fileName: fileName,
-            size: data.count,
-            fileType: "image/jpeg"
+            fileName: payload.fileName,
+            size: fileSize,
+            fileType: payload.mimeType,
+            metadata: timestamps
         )
         let preparePayload = LocalSendPrepareRequest(info: sender, files: [fileId: metadata])
         let prepareBody = try JSONEncoder().encode(preparePayload)
@@ -536,16 +559,40 @@ final class LocalSendManager: ObservableObject {
         var uploadReq = URLRequest(url: uploadURL)
         uploadReq.httpMethod = "POST"
         uploadReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        uploadReq.setValue("\(data.count)", forHTTPHeaderField: "Content-Length")
+        uploadReq.setValue("\(fileSize)", forHTTPHeaderField: "Content-Length")
         uploadReq.setValue("close", forHTTPHeaderField: "Connection")
 
-        let (_, uploadResp) = try await uploadSession.upload(for: uploadReq, from: data)
+        let uploadResp: URLResponse
+        switch payload.content {
+        case .memory(let data):
+            (_, uploadResp) = try await uploadSession.upload(for: uploadReq, from: data)
+        case .temporaryFile(let fileURL):
+            (_, uploadResp) = try await uploadSession.upload(for: uploadReq, fromFile: fileURL)
+        }
+
         guard let http = uploadResp as? HTTPURLResponse else {
             throw LocalSendError.unreachable("\(device.ip):\(device.port)", "上传无有效响应")
         }
         guard (200...299).contains(http.statusCode) else {
             throw LocalSendError.badResponse(device.alias, http.statusCode)
         }
+    }
+
+    private static func iso8601String(from date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.string(from: date)
+    }
+
+    /// 兼容保留单文件内存发送方法
+    func sendFile(data: Data, fileName: String, to device: LocalSendDevice) async throws {
+        let payload = ExportedMediaPayload(
+            content: .memory(data),
+            fileName: fileName,
+            mimeType: "image/jpeg",
+            creationDate: nil
+        )
+        try await sendPayload(payload, to: device)
     }
 
     // MARK: - Private helpers

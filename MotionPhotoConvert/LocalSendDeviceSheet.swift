@@ -3,6 +3,7 @@ import SwiftUI
 struct LocalSendDeviceSheet: View {
     @ObservedObject var manager: LocalSendManager
     @Binding var saveLocalCopy: Bool
+    @Binding var convertStaticHeicToJpeg: Bool
     @Environment(\.dismiss) private var dismiss
 
     @State private var manualIP: String = ""
@@ -134,6 +135,12 @@ struct LocalSendDeviceSheet: View {
 
                 Section("传输选项") {
                     Toggle("直传时同时保存到本机“文件”", isOn: $saveLocalCopy)
+                    Toggle("非实况静态 HEIC 自动转 JPG", isOn: $convertStaticHeicToJpeg)
+                    Text(convertStaticHeicToJpeg
+                         ? "普通 HEIC 照片会转为通用摆正 JPG 后发送（保留 EXIF/GPS）"
+                         : "普通静态图按原图无损直传（速度最快、保留 HDR 与全部元数据）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
 
                     HStack {
                         Text("接收端 PIN（可选）")

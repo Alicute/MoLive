@@ -9,41 +9,57 @@ struct PhotoPickerView: View {
     @Binding var showingFileImporter: Bool
 
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             if conversionState.selectedEntries.isEmpty {
                 ContentUnavailableView {
-                    Label("没有选择照片", systemImage: "photo.on.rectangle")
+                    Label("没有选择媒体", systemImage: "photo.on.rectangle.angled")
                 } description: {
                     Text(conversionState.convertMode == .liveToMotionJPEG
-                         ? "点击下方按钮从相册选择实况照片（秒开预览）"
-                         : "点击下方按钮从相册或文件选择动态照片")
+                         ? "支持直接全选实况、普通静态图和视频，导出时自动识别分流"
+                         : "点击下方按钮从相册或文件选择小米动态照片")
                 }
             } else {
-                HStack {
-                    Text("已选 \(conversionState.selectedEntries.count) 张")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("清空", role: .destructive) {
-                        conversionState.reset()
-                    }
-                    .font(.subheadline)
-                    .disabled(conversionState.isConverting)
-                }
-                .padding(.horizontal)
-
-                ScrollView {
-                    LazyVGrid(columns: [
-                        GridItem(.adaptive(minimum: 92), spacing: 8)
-                    ], spacing: 8) {
-                        ForEach(conversionState.selectedEntries) { entry in
-                            PhotoThumbnailCell(entry: entry, isDisabled: conversionState.isConverting) {
-                                conversionState.removeEntry(id: entry.id)
-                            }
+                VStack(spacing: 8) {
+                    HStack {
+                        Text(summaryText)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("清空", role: .destructive) {
+                            conversionState.reset()
                         }
+                        .font(.subheadline)
+                        .disabled(conversionState.isConverting)
                     }
                     .padding(.horizontal)
-                    .padding(.bottom, 8)
+
+                    if conversionState.convertMode == .liveToMotionJPEG {
+                        filterBar
+                    }
+                }
+
+                let displayed = conversionState.filteredEntries
+                if displayed.isEmpty {
+                    ContentUnavailableView {
+                        Label("当前筛选下没有内容", systemImage: "line.3.horizontal.decrease.circle")
+                    } description: {
+                        Text("可点击上方「全部」查看已选内容")
+                    }
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: [
+                            GridItem(.adaptive(minimum: 92), spacing: 8)
+                        ], spacing: 8) {
+                            ForEach(displayed) { entry in
+                                PhotoThumbnailCell(entry: entry, isDisabled: conversionState.isConverting) {
+                                    conversionState.removeEntry(id: entry.id)
+                                }
+                            }
+                        }
+                        .padding(.horizontal)
+                        .padding(.bottom, 8)
+                    }
                 }
             }
 
@@ -51,7 +67,8 @@ struct PhotoPickerView: View {
                 Button(action: {
                     showingPhotoPicker = true
                 }) {
-                    Label("从相册选择", systemImage: "photo.on.rectangle")
+                    Label(conversionState.convertMode == .liveToMotionJPEG ? "从相册全选（实况/静态/视频）" : "从相册选择",
+                          systemImage: "photo.on.rectangle")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
@@ -72,6 +89,54 @@ struct PhotoPickerView: View {
             }
             .padding(.horizontal)
         }
+    }
+
+    private var summaryText: String {
+        let total = conversionState.selectedEntries.count
+        guard conversionState.convertMode == .liveToMotionJPEG else {
+            return "已选 \(total) 张"
+        }
+        var parts: [String] = []
+        if conversionState.liveCount > 0 { parts.append("实况 \(conversionState.liveCount)") }
+        if conversionState.staticCount > 0 { parts.append("静态 \(conversionState.staticCount)") }
+        if conversionState.videoCount > 0 { parts.append("视频 \(conversionState.videoCount)") }
+        let detail = parts.isEmpty ? "" : "（\(parts.joined(separator: " · "))）"
+        return "共 \(total) 项\(detail)"
+    }
+
+    private var filterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                filterChip(.all, count: conversionState.selectedEntries.count)
+                if conversionState.liveCount > 0 {
+                    filterChip(.liveOnly, count: conversionState.liveCount)
+                }
+                if conversionState.staticCount > 0 {
+                    filterChip(.staticOnly, count: conversionState.staticCount)
+                }
+                if conversionState.videoCount > 0 {
+                    filterChip(.videoOnly, count: conversionState.videoCount)
+                }
+            }
+            .padding(.horizontal)
+        }
+    }
+
+    private func filterChip(_ filter: EntryFilter, count: Int) -> some View {
+        let isSelected = conversionState.activeFilter == filter
+        return Button {
+            conversionState.activeFilter = filter
+        } label: {
+            Text("\(filter.label) \(count)")
+                .font(.caption.weight(isSelected ? .semibold : .regular))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(isSelected ? Color.blue : Color(.secondarySystemBackground))
+                .foregroundStyle(isSelected ? .white : .primary)
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(conversionState.isConverting)
     }
 }
 
@@ -99,6 +164,9 @@ private struct PhotoThumbnailCell: View {
         }
         .frame(width: 96, height: 96)
         .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(alignment: .bottomLeading) {
+            kindBadge
+        }
         .overlay(alignment: .topTrailing) {
             if !isDisabled {
                 Button(action: onDelete) {
@@ -120,6 +188,47 @@ private struct PhotoThumbnailCell: View {
                 requestID = PHInvalidImageRequestID
             }
         }
+    }
+
+    @ViewBuilder
+    private var kindBadge: some View {
+        switch entry.kind {
+        case .livePhoto:
+            HStack(spacing: 2) {
+                Image(systemName: "livephoto")
+                Text("LIVE")
+            }
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(Color.black.opacity(0.55))
+            .clipShape(Capsule())
+            .padding(4)
+        case .video:
+            HStack(spacing: 2) {
+                Image(systemName: "video.fill")
+                if let duration = entry.duration {
+                    Text(Self.formatDuration(duration))
+                }
+            }
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(Color.black.opacity(0.55))
+            .clipShape(Capsule())
+            .padding(4)
+        case .staticPhoto:
+            EmptyView()
+        }
+    }
+
+    private static func formatDuration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        let mins = total / 60
+        let secs = total % 60
+        return String(format: "%d:%02d", mins, secs)
     }
 
     private func loadThumbnail() async {
@@ -149,7 +258,6 @@ private struct PhotoThumbnailCell: View {
                 return
             }
 
-            // 兜底：无 assetIdentifier 时仅对可见单元格按需加载并下采样
             if let data = try? await item.loadTransferable(type: Data.self),
                let downsampled = Self.downsampleImage(data: data, maxPixelSize: 220) {
                 thumbnail = downsampled
